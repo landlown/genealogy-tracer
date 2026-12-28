@@ -234,8 +234,6 @@ select{width:100%;border:1px solid var(--line);border-radius:6px;padding:5px 6px
 <script>
 let IMG_W = __IMG_W__, IMG_H = __IMG_H__;
 const GBK_B64 = "__GBK_B64__";
-const VEC_FONTS = __VEC_FONTS__;
-const vecFontCache = {};
 let GBK_MAP = null;
 function initGBK(){
   if(GBK_MAP) return;
@@ -1223,149 +1221,48 @@ function exportDXF(utf8){
   download(utf8?'族谱图元描图_UTF8.dxf':'族谱图元描图.dxf',bytes,'application/dxf');
   log(`已导出 DXF(${utf8?'UTF-8':'GBK 通用'})：${allSegments().length} 线 + ${n} 字${utf8?'（适合 AutoCAD 2018+）':'（适合 AutoCAD/中望/浩辰等）'}`);
 }
-// 单页图像 PDF 生成器（纯离线，无外部依赖）：把画布渲染结果嵌入为 JPEG XObject
-function vecB64ToBytes(b64){
-  const bin=atob(b64), a=new Uint8Array(bin.length);
-  for(let i=0;i<bin.length;i++) a[i]=bin.charCodeAt(i);
-  return a;
+function vecPdfFontName(f){
+  return f==='kai'?'KaiTi':f==='hei'?'SimHei':f==='fang'?'FangSong':'SimSun';
 }
-// 纯 JS DEFLATE 解压（供不支持 DecompressionStream 的浏览器兜底）
-function vecInflateRaw(src){
-  let out=new Uint8Array(Math.max(4096,src.length*4)), n=0;
-  const push=v=>{ if(n>=out.length){ const b=new Uint8Array(out.length*2); b.set(out); out=b; } out[n++]=v; };
-  let p=0, bitBuf=0, bitCnt=0;
-  const bits=k=>{ while(bitCnt<k){ if(p>=src.length) throw new Error('truncated deflate'); bitBuf|=src[p++]<<bitCnt; bitCnt+=8; } const v=bitBuf&((1<<k)-1); bitBuf>>>=k; bitCnt-=k; return v; };
-  const huff=lens=>{
-    const cnt=new Int32Array(16), next=new Int32Array(16); let code=0, max=0;
-    for(const l of lens) if(l){ cnt[l]++; if(l>max) max=l; }
-    for(let b=1;b<=15;b++){ code=(code+cnt[b-1])<<1; next[b]=code; }
-    const tab=[]; for(let b=1;b<=max;b++) tab[b]=new Int32Array(1<<b).fill(-1);
-    for(let i=0;i<lens.length;i++){
-      const l=lens[i]; if(!l) continue;
-      tab[l][next[l]++]=i;
-    }
-    return {tab,max};
-  };
-  const dec=h=>{ let code=0; for(let l=1;l<=h.max;l++){ code=(code<<1)|bits(1); const s=h.tab[l][code]; if(s>=0) return s; } throw new Error('bad huffman'); };
-  const lb=[3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258];
-  const le=[0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0];
-  const db=[1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577];
-  const de=[0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13];
-  const clOrder=[16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15];
-  let final=0;
-  do{
-    final=bits(1); const type=bits(2);
-    if(type===0){
-      bitBuf=0; bitCnt=0;
-      const len=src[p]|(src[p+1]<<8); p+=4;
-      for(let i=0;i<len;i++) push(src[p++]);
-    }else if(type===1||type===2){
-      let lit, dist;
-      if(type===1){
-        lit=huff([...Array(144).fill(8),...Array(112).fill(9),...Array(24).fill(7),...Array(8).fill(8)]);
-        dist=huff(new Array(30).fill(5));
-      }else{
-        const hlit=bits(5)+257, hdist=bits(5)+1, hclen=bits(4)+4;
-        const clLens=new Array(19).fill(0);
-        for(let i=0;i<hclen;i++) clLens[clOrder[i]]=bits(3);
-        const cl=huff(clLens), lens=[];
-        while(lens.length<hlit+hdist){
-          const s=dec(cl);
-          if(s<16) lens.push(s);
-          else if(s===16){ const r=bits(2)+3, prev=lens[lens.length-1]; for(let i=0;i<r;i++) lens.push(prev); }
-          else if(s===17){ const r=bits(3)+3; for(let i=0;i<r;i++) lens.push(0); }
-          else { const r=bits(7)+11; for(let i=0;i<r;i++) lens.push(0); }
-        }
-        lit=huff(lens.slice(0,hlit)); dist=huff(lens.slice(hlit));
-      }
-      for(;;){
-        const s=dec(lit);
-        if(s<256) push(s);
-        else if(s===256) break;
-        else{
-          const li=s-257, length=lb[li]+bits(le[li]);
-          const di=dec(dist), d=db[di]+bits(de[di]);
-          for(let i=0;i<length;i++) push(out[n-d]);
-        }
-      }
-    }else throw new Error('invalid deflate block');
-  }while(!final);
-  return out.subarray(0,n);
-}
-async function vecDecompressGzip(data){
-  if(typeof DecompressionStream==='function'){
-    try{
-      const ds=new DecompressionStream('gzip'), w=ds.writable.getWriter();
-      w.write(data).then(()=>w.close()).catch(()=>{});
-      return new Uint8Array(await new Response(ds.readable).arrayBuffer());
-    }catch(e){}
-  }
-  return vecInflateRaw(data.subarray(10,data.length-8));
-}
-function vecFontData(key){
-  if(vecFontCache[key]) return vecFontCache[key];
-  const m=VEC_FONTS[key]; if(!m) return null;
-  const raw=vecB64ToBytes(m.b64);
-  if(!m.gz) return vecFontCache[key]=raw;
-  // 扩展字体按需解压；浏览器不支持时由 vecInflateRaw 兜底
-  return vecFontCache[key]=vecInflateRaw(raw.subarray(10,raw.length-8));
-}
-async function vecEnsureFonts(){
-  for(const k of Object.keys(VEC_FONTS)){
-    if(VEC_FONTS[k].gz && !vecFontCache[k]){
-      vecFontCache[k]=await vecDecompressGzip(vecB64ToBytes(VEC_FONTS[k].b64));
-    }
-  }
-}
-function vecFontKey(f){ return VEC_FONTS[f]?f:(f==='yahei'||f==='li'?'hei':'song'); }
 function vecHex4(n){ return Math.max(0,n).toString(16).toUpperCase().padStart(4,'0'); }
 function vecRgb(c){
   const m=/^#([0-9a-f]{6})$/i.exec(c||''); if(!m) return [0,0,0];
   const n=parseInt(m[1],16);
   return [((n>>16)&255)/255,((n>>8)&255)/255,(n&255)/255];
 }
-// 真矢量 PDF：框线/连线为 PDF 路径，文字为嵌入中文字体子集的可选中文本（Identity-H + ToUnicode）
-async function exportVectorPDF(){
-  await vecEnsureFonts();
+// 真矢量 PDF（不嵌入字体包）：框线/连线为 PDF 路径，文字为系统字体真文本（UniGB-UCS2-H），可在 PDF 编辑器选中改字
+function exportVectorPDF(){
   const S=.75, X=x=>x*S, Y=y=>(IMG_H-y)*S;
   const enc=new TextEncoder();
-  const items=[], used={}, missing=new Set();
-  const pickFont=(ch, preferred)=>{
-    for(const k of [preferred,'song','kai','hei','fang','ext']){
-      const m=VEC_FONTS[k]; if(!m) continue;
-      if(m.cmap[ch]!==undefined) return {key:k, gid:m.cmap[ch]};
-    }
-    return null;
-  };
+  const items=[], used=new Set();
   shapes.forEach(sh=>{
     if(sh.type!=='box' && sh.type!=='note') return;
     const lay=sh.type==='note'?noteLayout(sh):boxTextLayout(sh); if(!lay) return;
     const sp=sh.type==='note'?(sh.space||1):1;
     const color=vecRgb(objColor(sh));
+    const key=vecPdfFontName(objFont(sh));
     lay.pos.forEach(([ch,px,py])=>{
-      const f=pickFont(ch, vecFontKey(objFont(sh)));
-      if(!f){ missing.add(ch); return; }
-      items.push({ch,key:f.key,gid:f.gid,px,py,fs:lay.fs,adv:charAdvance(ch,lay.fs,sp),color});
-      if(!used[f.key]) used[f.key]=new Map();
-      used[f.key].set(f.gid,ch);
+      if(ch.codePointAt(0)>0xFFFF) return;
+      items.push({ch,key,px,py,fs:lay.fs,adv:charAdvance(ch,lay.fs,sp),color});
+      used.add(key);
     });
   });
-  const keys=Object.keys(used), prefixes=['AAAAAA','AAAAAB','AAAAAC','AAAAAD','AAAAAE','AAAAAF'];
+  const keys=[...used];
   let content='q\n'+(lineW()*S).toFixed(2)+' w\n0 0 0 RG\n';
   allSegments().forEach(([x0,y0,x1,y1])=>{
     content+=`${X(x0).toFixed(2)} ${Y(y0).toFixed(2)} m ${X(x1).toFixed(2)} ${Y(y1).toFixed(2)} l S\n`;
   });
   content+='Q\n';
   keys.forEach((key,i)=>{
-    const m=VEC_FONTS[key], fname='F'+(i+1), upm=m.upm||1000;
-    const asc=m.ascent||upm*.88, desc=m.descent||-upm*.12;
+    const fname='F'+(i+1);
     items.filter(it=>it.key===key).forEach(it=>{
       const fsPt=it.fs*S, adv=it.adv*S;
-      const wNat=(m.widths[it.gid]||upm)/upm*fsPt;
+      const wNat=(/^[\x20-\x7e]$/.test(it.ch)?0.5:1)*fsPt;
       const tz=wNat>0?Math.max(20,Math.min(300,adv/wNat*100)):100;
-      const tx=X(it.px)-adv/2, ty=Y(it.py)-(asc+desc)/2/upm*fsPt;
+      const tx=X(it.px)-adv/2, ty=Y(it.py)-0.36*fsPt;
       const [r,g,b]=it.color;
-      content+=`BT /${fname} ${fsPt.toFixed(2)} Tf ${r.toFixed(3)} ${g.toFixed(3)} ${b.toFixed(3)} rg ${tz.toFixed(1)} Tz 1 0 0 1 ${tx.toFixed(2)} ${ty.toFixed(2)} Tm <${vecHex4(it.gid)}> Tj ET\n`;
+      const hex=[...it.ch].map(c=>vecHex4(c.codePointAt(0))).join('');
+      content+=`BT /${fname} ${fsPt.toFixed(2)} Tf ${r.toFixed(3)} ${g.toFixed(3)} ${b.toFixed(3)} rg ${tz.toFixed(1)} Tz 1 0 0 1 ${tx.toFixed(2)} ${ty.toFixed(2)} Tm <${hex}> Tj ET\n`;
     });
   });
   const pageW=IMG_W*S, pageH=IMG_H*S;
@@ -1376,37 +1273,23 @@ async function exportVectorPDF(){
   put('%PDF-1.4\n'); put(new Uint8Array([0x25,0xE2,0xE3,0xCF,0xD3,0x0A]));
   obj(1,'<< /Type /Catalog /Pages 2 0 R >>');
   obj(2,'<< /Type /Pages /Kids [3 0 R] /Count 1 >>');
-  const fontRefs=keys.map((_,i)=>`/F${i+1} ${5+5*i} 0 R`).join(' ');
+  const fontRefs=keys.map((_,i)=>`/F${i+1} ${5+3*i} 0 R`).join(' ');
   obj(3,`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageW.toFixed(2)} ${pageH.toFixed(2)}] /Resources << /Font << ${fontRefs} >> >> /Contents 4 0 R >>`);
   streamObj(4,'',enc.encode(content));
   keys.forEach((key,i)=>{
-    const baseId=5+5*i, t0=baseId, cid=baseId+1, desc=baseId+2, file=baseId+3, cmap=baseId+4;
-    const m=VEC_FONTS[key], upm=m.upm||1000, base=prefixes[i]+'+'+m.name, sc=1000/upm;
-    const bb=m.bbox||[0,-upm*.12,upm,upm*.88], asc=(m.ascent||upm*.88)*sc, descV=(m.descent||-upm*.12)*sc;
-    obj(t0,`<< /Type /Font /Subtype /Type0 /BaseFont /${base} /Encoding /Identity-H /DescendantFonts [${cid} 0 R] /ToUnicode ${cmap} 0 R >>`);
-    obj(cid,`<< /Type /Font /Subtype /CIDFontType2 /BaseFont /${base} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor ${desc} 0 R /DW 1000 /CIDToGIDMap /Identity >>`);
-    obj(desc,`<< /Type /FontDescriptor /FontName /${base} /Flags 4 /FontBBox [${(bb[0]*sc).toFixed(0)} ${(bb[1]*sc).toFixed(0)} ${(bb[2]*sc).toFixed(0)} ${(bb[3]*sc).toFixed(0)}] /ItalicAngle 0 /Ascent ${asc.toFixed(0)} /Descent ${descV.toFixed(0)} /CapHeight ${asc.toFixed(0)} /StemV 80 /FontFile2 ${file} 0 R >>`);
-    const ttf=vecFontData(key);
-    streamObj(file,`/Length1 ${ttf.length}`,ttf);
-    const pairs=[...used[key].entries()];
-    let cm='/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /'+base+' def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n';
-    for(let j=0;j<pairs.length;j+=100){
-      const slice=pairs.slice(j,j+100);
-      cm+=`${slice.length} beginbfchar\n`;
-      slice.forEach(([gid,ch])=>{ cm+=`<${vecHex4(gid)}> <${vecHex4(ch.codePointAt(0))}>\n`; });
-      cm+='endbfchar\n';
-    }
-    cm+='endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n';
-    streamObj(cmap,'/Type /CMap',enc.encode(cm));
+    const baseId=5+3*i, t0=baseId, cid=baseId+1, desc=baseId+2;
+    obj(t0,`<< /Type /Font /Subtype /Type0 /BaseFont /${key} /Encoding /UniGB-UCS2-H /DescendantFonts [${cid} 0 R] >>`);
+    obj(cid,`<< /Type /Font /Subtype /CIDFontType2 /BaseFont /${key} /CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 4 >> /FontDescriptor ${desc} 0 R /DW 1000 /CIDToGIDMap /Identity >>`);
+    obj(desc,`<< /Type /FontDescriptor /FontName /${key} /Flags 4 /FontBBox [0 -140 1000 860] /ItalicAngle 0 /Ascent 860 /Descent -140 /CapHeight 860 /StemV 80 >>`);
   });
-  const total=4+5*keys.length, xref=pos;
+  const total=4+3*keys.length, xref=pos;
   put(`xref\n0 ${total+1}\n0000000000 65535 f \n`);
   for(let i=1;i<=total;i++) put(String(offsets[i]).padStart(10,'0')+' 00000 n \n');
   put(`trailer\n<< /Size ${total+1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`);
   const out=new Uint8Array(pos); let k=0;
   for(const c of chunks){ out.set(c,k); k+=c.length; }
   download('族谱图元描图_矢量.pdf',out,'application/pdf');
-  log(`已导出矢量 PDF：${allSegments().length} 条矢量线 + ${items.length} 个可选中文字，内嵌字体 ${keys.length} 种`+(missing.size?`（仍有 ${missing.size} 个字符未嵌入：${[...missing].join('')}）`:''));
+  log(`已导出矢量 PDF：${allSegments().length} 条矢量线 + ${items.length} 个可选中文字（不嵌字体包，由本机系统字体渲染；缺字可在 PDF 编辑器中手动补）`);
 }
 function buildSingleImagePDF(jpg, pw, ph, pageW, pageH){
   const enc=new TextEncoder(), chunks=[]; let pos=0, offsets=[0];

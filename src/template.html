@@ -202,7 +202,8 @@ select{width:100%;border:1px solid var(--line);border-radius:6px;padding:5px 6px
     </div>
     <div class="sec">
       <label>保存与导出</label>
-      <div class="row"><button id="bExpPDF" class="pri">导出 PDF（与画布一致）</button></div>
+      <div class="row"><button id="bExpPDF" class="pri">导出 PDF（与画布一致）</button><button id="bExpVecPDF" class="pri" title="框线为矢量路径、文字为可选中可修改的真文本">导出矢量 PDF</button></div>
+      <div class="tag" style="margin-top:4px">矢量 PDF 线条与文字均为矢量，可在 PDF 编辑器中选中改字；内嵌宋/楷/黑/仿宋字形子集，无需本机字体</div>
       <div class="row" style="margin-top:5px">
         <div><label>清晰度</label><select id="pdfScale"><option value="0.5">50%</option><option value="0.75" selected>75%</option><option value="1">100%（原尺寸）</option></select></div>
         <div style="flex:1;display:flex;align-items:flex-end"><label class="chk" style="margin:0"><input type="checkbox" id="pdfBg"> 含背景图</label></div>
@@ -233,6 +234,8 @@ select{width:100%;border:1px solid var(--line);border-radius:6px;padding:5px 6px
 <script>
 let IMG_W = __IMG_W__, IMG_H = __IMG_H__;
 const GBK_B64 = "__GBK_B64__";
+const VEC_FONTS = __VEC_FONTS__;
+const vecFontCache = {};
 let GBK_MAP = null;
 function initGBK(){
   if(GBK_MAP) return;
@@ -1221,6 +1224,106 @@ function exportDXF(utf8){
   log(`已导出 DXF(${utf8?'UTF-8':'GBK 通用'})：${allSegments().length} 线 + ${n} 字${utf8?'（适合 AutoCAD 2018+）':'（适合 AutoCAD/中望/浩辰等）'}`);
 }
 // 单页图像 PDF 生成器（纯离线，无外部依赖）：把画布渲染结果嵌入为 JPEG XObject
+function vecB64ToBytes(b64){
+  const bin=atob(b64), a=new Uint8Array(bin.length);
+  for(let i=0;i<bin.length;i++) a[i]=bin.charCodeAt(i);
+  return a;
+}
+function vecFontData(key){
+  if(vecFontCache[key]) return vecFontCache[key];
+  const m=VEC_FONTS[key]; if(!m) return null;
+  return vecFontCache[key]=vecB64ToBytes(m.b64);
+}
+function vecFontKey(f){ return VEC_FONTS[f]?f:(f==='yahei'||f==='li'?'hei':'song'); }
+function vecHex4(n){ return Math.max(0,n).toString(16).toUpperCase().padStart(4,'0'); }
+function vecRgb(c){
+  const m=/^#([0-9a-f]{6})$/i.exec(c||''); if(!m) return [0,0,0];
+  const n=parseInt(m[1],16);
+  return [((n>>16)&255)/255,((n>>8)&255)/255,(n&255)/255];
+}
+// 真矢量 PDF：框线/连线为 PDF 路径，文字为嵌入中文字体子集的可选中文本（Identity-H + ToUnicode）
+function exportVectorPDF(){
+  const S=.75, X=x=>x*S, Y=y=>(IMG_H-y)*S;
+  const enc=new TextEncoder();
+  const items=[], used={}, missing=new Set();
+  const pickFont=(ch, preferred)=>{
+    for(const k of [preferred,'song','kai','hei','fang']){
+      const m=VEC_FONTS[k]; if(!m) continue;
+      if(m.cmap[ch]!==undefined) return {key:k, gid:m.cmap[ch]};
+    }
+    return null;
+  };
+  shapes.forEach(sh=>{
+    if(sh.type!=='box' && sh.type!=='note') return;
+    const lay=sh.type==='note'?noteLayout(sh):boxTextLayout(sh); if(!lay) return;
+    const sp=sh.type==='note'?(sh.space||1):1;
+    const color=vecRgb(objColor(sh));
+    lay.pos.forEach(([ch,px,py])=>{
+      const f=pickFont(ch, vecFontKey(objFont(sh)));
+      if(!f){ missing.add(ch); return; }
+      items.push({ch,key:f.key,gid:f.gid,px,py,fs:lay.fs,adv:charAdvance(ch,lay.fs,sp),color});
+      if(!used[f.key]) used[f.key]=new Map();
+      used[f.key].set(f.gid,ch);
+    });
+  });
+  const keys=Object.keys(used), prefixes=['AAAAAA','AAAAAB','AAAAAC','AAAAAD','AAAAAE','AAAAAF'];
+  let content='q\n'+(lineW()*S).toFixed(2)+' w\n0 0 0 RG\n';
+  allSegments().forEach(([x0,y0,x1,y1])=>{
+    content+=`${X(x0).toFixed(2)} ${Y(y0).toFixed(2)} m ${X(x1).toFixed(2)} ${Y(y1).toFixed(2)} l S\n`;
+  });
+  content+='Q\n';
+  keys.forEach((key,i)=>{
+    const m=VEC_FONTS[key], fname='F'+(i+1), upm=m.upm||1000;
+    const asc=m.ascent||upm*.88, desc=m.descent||-upm*.12;
+    items.filter(it=>it.key===key).forEach(it=>{
+      const fsPt=it.fs*S, adv=it.adv*S;
+      const wNat=(m.widths[it.gid]||upm)/upm*fsPt;
+      const tz=wNat>0?Math.max(20,Math.min(300,adv/wNat*100)):100;
+      const tx=X(it.px)-adv/2, ty=Y(it.py)-(asc+desc)/2/upm*fsPt;
+      const [r,g,b]=it.color;
+      content+=`BT /${fname} ${fsPt.toFixed(2)} Tf ${r.toFixed(3)} ${g.toFixed(3)} ${b.toFixed(3)} rg ${tz.toFixed(1)} Tz 1 0 0 1 ${tx.toFixed(2)} ${ty.toFixed(2)} Tm <${vecHex4(it.gid)}> Tj ET\n`;
+    });
+  });
+  const pageW=IMG_W*S, pageH=IMG_H*S;
+  const chunks=[], offsets=[0]; let pos=0;
+  const put=s=>{ const b=typeof s==='string'?enc.encode(s):s; chunks.push(b); pos+=b.length; };
+  const obj=(id,body)=>{ offsets[id]=pos; put(`${id} 0 obj\n${body}\nendobj\n`); };
+  const streamObj=(id,dict,data)=>{ offsets[id]=pos; put(`${id} 0 obj\n<< ${dict} /Length ${data.length} >>\nstream\n`); put(data); put('\nendstream\nendobj\n'); };
+  put('%PDF-1.4\n'); put(new Uint8Array([0x25,0xE2,0xE3,0xCF,0xD3,0x0A]));
+  obj(1,'<< /Type /Catalog /Pages 2 0 R >>');
+  obj(2,'<< /Type /Pages /Kids [3 0 R] /Count 1 >>');
+  const fontRefs=keys.map((_,i)=>`/F${i+1} ${5+5*i} 0 R`).join(' ');
+  obj(3,`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageW.toFixed(2)} ${pageH.toFixed(2)}] /Resources << /Font << ${fontRefs} >> >> /Contents 4 0 R >>`);
+  streamObj(4,'',enc.encode(content));
+  keys.forEach((key,i)=>{
+    const baseId=5+5*i, t0=baseId, cid=baseId+1, desc=baseId+2, file=baseId+3, cmap=baseId+4;
+    const m=VEC_FONTS[key], upm=m.upm||1000, base=prefixes[i]+'+'+m.name, sc=1000/upm;
+    const bb=m.bbox||[0,-upm*.12,upm,upm*.88], asc=(m.ascent||upm*.88)*sc, descV=(m.descent||-upm*.12)*sc;
+    obj(t0,`<< /Type /Font /Subtype /Type0 /BaseFont /${base} /Encoding /Identity-H /DescendantFonts [${cid} 0 R] /ToUnicode ${cmap} 0 R >>`);
+    obj(cid,`<< /Type /Font /Subtype /CIDFontType2 /BaseFont /${base} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor ${desc} 0 R /DW 1000 /CIDToGIDMap /Identity >>`);
+    obj(desc,`<< /Type /FontDescriptor /FontName /${base} /Flags 4 /FontBBox [${(bb[0]*sc).toFixed(0)} ${(bb[1]*sc).toFixed(0)} ${(bb[2]*sc).toFixed(0)} ${(bb[3]*sc).toFixed(0)}] /ItalicAngle 0 /Ascent ${asc.toFixed(0)} /Descent ${descV.toFixed(0)} /CapHeight ${asc.toFixed(0)} /StemV 80 /FontFile2 ${file} 0 R >>`);
+    const ttf=vecFontData(key);
+    streamObj(file,`/Length1 ${ttf.length}`,ttf);
+    const pairs=[...used[key].entries()];
+    let cm='/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /'+base+' def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n';
+    for(let j=0;j<pairs.length;j+=100){
+      const slice=pairs.slice(j,j+100);
+      cm+=`${slice.length} beginbfchar\n`;
+      slice.forEach(([gid,ch])=>{ cm+=`<${vecHex4(gid)}> <${vecHex4(ch.codePointAt(0))}>\n`; });
+      cm+='endbfchar\n';
+    }
+    cm+='endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n';
+    streamObj(cmap,'/Type /CMap',enc.encode(cm));
+  });
+  const total=4+5*keys.length, xref=pos;
+  put(`xref\n0 ${total+1}\n0000000000 65535 f \n`);
+  for(let i=1;i<=total;i++) put(String(offsets[i]).padStart(10,'0')+' 00000 n \n');
+  put(`trailer\n<< /Size ${total+1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`);
+  const out=new Uint8Array(pos); let k=0;
+  for(const c of chunks){ out.set(c,k); k+=c.length; }
+  download('族谱图元描图_矢量.pdf',out,'application/pdf');
+  log(`已导出矢量 PDF：${allSegments().length} 条矢量线 + ${items.length} 个可选中文字，内嵌字体 ${keys.length} 种`+(missing.size?`（${missing.size} 个生僻字未嵌入，可改用图像 PDF）`:''));
+}
 function buildSingleImagePDF(jpg, pw, ph, pageW, pageH){
   const enc=new TextEncoder(), chunks=[]; let pos=0, offsets=[0];
   const put=s=>{ const b=typeof s==='string'?enc.encode(s):s; chunks.push(b); pos+=b.length; };
@@ -1269,6 +1372,7 @@ function exportPDF(){
   log(`已导出 PDF：${W}×${H}px（${Math.round(k*100)}%），页面 ${pageW.toFixed(0)}×${pageH.toFixed(0)}pt，按背景图原始比例输出`);
 }
 document.getElementById('bExpPDF').onclick=()=>exportPDF();
+document.getElementById('bExpVecPDF').onclick=()=>exportVectorPDF();
 document.getElementById('bExpDXF').onclick=()=>exportDXF(false);
 document.getElementById('bExpDXF8').onclick=()=>exportDXF(true);
 ['dxfSize','dxfBase'].forEach(id=>document.getElementById(id).onchange=e=>{

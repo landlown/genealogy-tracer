@@ -1,0 +1,5 @@
+# Local editor backups / personal genealogy images
+*.json.bak
+*.tmp
+.DS_Store
+Thumbs.db

@@ -22,7 +22,7 @@ def main():
     html = TPL.read_text(encoding="utf-8")
     table = GBK.read_text(encoding="ascii").strip()
     vec_fonts = {}
-    for key in ("song", "kai", "hei", "fang"):
+    for key in ("song", "kai", "hei", "fang", "ext"):
         meta = json.loads((FONTS / f"vecfont_{key}.json").read_text(encoding="utf-8"))
         meta["b64"] = (FONTS / f"vecfont_{key}.b64").read_text(encoding="ascii").strip()
         vec_fonts[key] = meta
